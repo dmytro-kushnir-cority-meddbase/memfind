@@ -265,6 +265,11 @@ try
         finally { if (!skipWorker.HasExited) skipWorker.Kill(entireProcessTree: true); }
         Check(skipWorker.ExitCode == 0 && await skipWorker.StandardOutput.ReadToEndAsync() == "", "short prompt is skipped");
     }
+    Check(ContextHook.HarnessMade("<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>"), "task notification is not a prompt");
+    Check(ContextHook.HarnessMade("[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event"), "system notification is not a prompt");
+    Check(ContextHook.HarnessMade("Another Claude session sent a message:\n<agent-message from=\"a1\">\nreport"), "subagent report is not a prompt");
+    Check(!ContextHook.HarnessMade("why did the task notification hook fire on every background build"), "a typed prompt about notifications is a prompt");
+    Check(!ContextHook.HarnessMade("<pasted_content id=\"1\">\nthe index is rebuilt\n</pasted_content>"), "pasted text is a prompt");
     // Documents: splitting, front matter, FTS query building, and an incremental full-text round trip.
     {
         var rowsText = string.Join("\n", Enumerable.Range(1, 60).Select(i => $"|field{i}|{new string('x', 40)} value {i}|"));
@@ -431,7 +436,29 @@ static void TranscriptContracts()
             payload = new { type, text = "Never index tool records" } });
         Check(!transcript.TryRead(tool, 3, true, out _), "Codex tool/reasoning records excluded");
     }
+    foreach (var record in new[] { "[external_agent_tool_call: Read]\nfile: C:\\notes.md\n[/external_agent_tool_call]",
+        "[external_agent_tool_result]\n1\t# Notes\n[/external_agent_tool_result]" })
+    {
+        var imported = JsonSerializer.SerializeToUtf8Bytes(new { type = "response_item", timestamp,
+            payload = new { type = "message", role = "assistant", content = new[] { new { type = "output_text", text = record } } } });
+        Check(!transcript.TryRead(imported, 4, true, out _), "tool records of an imported Claude session excluded");
+    }
+    var report = JsonSerializer.SerializeToUtf8Bytes(new { type = "response_item", timestamp,
+        payload = new { type = "message", role = "user", content = new[] { new { type = "input_text",
+            text = "<task-notification>\n<result>The subagent's report</result>\n</task-notification>" } } } });
+    Check(transcript.TryRead(report, 5, true, out _), "subagent report of an imported Claude session kept");
     var claude = JsonSerializer.SerializeToUtf8Bytes(new { type = "user", timestamp, message = new { role = "user",
         content = new[] { new { type = "tool_result", text = "Never index a tool result" } } } });
     Check(!Chats.TryReadKept(claude, true, out _), "Claude tool result excluded");
+
+    var findings = new string('f', Chats.AssistantMinChars);
+    byte[] ToolUse(string name, object input) => JsonSerializer.SerializeToUtf8Bytes(new { type = "assistant", timestamp,
+        message = new { role = "assistant", content = new object[] { new { type = "tool_use", id = "toolu_1", name, input } } } });
+    Check(Chats.TryReadKept(ToolUse("SubagentHandback", new { message = "VERDICT: no guard blocks the date change. " + findings }), true, out var handback)
+        && handback.Role == "assistant" && handback.Text.StartsWith("VERDICT: no guard", StringComparison.Ordinal),
+        "subagent handback report indexed");
+    Check(Chats.TryReadKept(ToolUse("StructuredOutput", new { verdict = "refuted", findings = new[] { new { reason = findings, line = 12 } } }), true, out var structured)
+        && structured.Text == "refuted\n\n" + findings, "structured report indexed as its string values");
+    Check(!Chats.TryReadKept(ToolUse("Write", new { file_path = "C:\\notes.md", content = "Never index a tool call. " + findings }), true, out _),
+        "other Claude tool calls excluded");
 }

@@ -453,6 +453,8 @@ internal static class Chats
             }
 
             var isText = false;
+            var isToolUse = false;
+            var isReport = false;
             string? text = null;
 
             while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
@@ -462,21 +464,50 @@ internal static class Chats
 
                 var typeProperty = reader.ValueTextEquals("type"u8);
                 var textProperty = reader.ValueTextEquals("text"u8);
+                var nameProperty = reader.ValueTextEquals("name"u8);
+                var inputProperty = reader.ValueTextEquals("input"u8);
                 if (!reader.Read())
                     return;
 
                 if (typeProperty)
+                {
                     isText =
                         reader.TokenType == JsonTokenType.String
                         && reader.ValueTextEquals("text"u8);
+                    isToolUse =
+                        reader.TokenType == JsonTokenType.String
+                        && reader.ValueTextEquals("tool_use"u8);
+                }
                 else if (textProperty && reader.TokenType == JsonTokenType.String)
                     text = reader.GetString();
+                else if (nameProperty && reader.TokenType == JsonTokenType.String)
+                    isReport =
+                        reader.ValueTextEquals("SubagentHandback"u8)
+                        || reader.ValueTextEquals("StructuredOutput"u8);
+                else if (inputProperty && isToolUse && isReport && reader.TokenType == JsonTokenType.StartObject)
+                    ReadReport(ref reader, ref texts);
                 else
                     reader.Skip();
             }
 
             if (isText && text is not null)
                 (texts ??= []).Add(text);
+        }
+    }
+
+    /// <summary>
+    /// A subagent's report is the input of its last tool call, not a text block: SubagentHandback carries one
+    /// <c>message</c>, StructuredOutput whatever the workflow's schema asked for. Takes every string value. Claude
+    /// Code writes <c>name</c> before <c>input</c>; a block in another order is skipped, like any other tool call.
+    /// </summary>
+    private static void ReadReport(ref Utf8JsonReader reader, ref List<string>? texts)
+    {
+        var depth = reader.CurrentDepth;
+        while (reader.Read() && reader.CurrentDepth > depth)
+        {
+            if (reader.TokenType == JsonTokenType.String && reader.GetString() is { Length: > 0 } value
+                && !string.IsNullOrWhiteSpace(value))
+                (texts ??= []).Add(value);
         }
     }
 

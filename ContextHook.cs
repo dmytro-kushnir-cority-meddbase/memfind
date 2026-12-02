@@ -113,6 +113,18 @@ internal static partial class ContextHook
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(nint handle);
 
+    /// <summary>
+    /// A turn the harness wrote, not the user: a background-task notification or a subagent's report. Claude Code
+    /// submits these through UserPromptSubmit too, and recall on their text is noise.
+    /// </summary>
+    internal static bool HarnessMade(string prompt)
+    {
+        var head = prompt.AsSpan(0, Math.Min(prompt.Length, 400));
+        return head.Contains("<task-notification>", StringComparison.Ordinal)
+            || head.Contains("<agent-message from=", StringComparison.Ordinal)
+            || head.TrimStart().StartsWith("[SYSTEM NOTIFICATION", StringComparison.Ordinal);
+    }
+
     private static string? Context(string store, ModelSpec[] specs, RecencyOptions recency, int k, bool lexical,
         bool hostGpu)
     {
@@ -124,6 +136,7 @@ internal static partial class ContextHook
         var evt = document.RootElement;
         var prompt = Get(evt, "prompt");
         if (Get(evt, "hook_event_name") != "UserPromptSubmit"
+            || HarnessMade(prompt)
             || prompt.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length < 3)
             return null;
 

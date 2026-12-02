@@ -95,7 +95,7 @@ internal sealed record Transcript(bool Codex, bool Agent, string Session, string
                 }
             }
             var body = string.Join("\n\n", texts).Trim();
-            if (body.Length == 0)
+            if (body.Length == 0 || ImportedToolRecord(body))
             {
                 return false;
             }
@@ -111,6 +111,14 @@ internal sealed record Transcript(bool Codex, bool Agent, string Session, string
             return false;
         }
     }
+
+    /// <summary>
+    /// A tool call or tool result of a Claude session imported into Codex. The import writes each one as an assistant
+    /// message, but nobody said it. A subagent's report arrives as a user message and is kept.
+    /// </summary>
+    internal static bool ImportedToolRecord(string body) =>
+        body.StartsWith("[external_agent_tool_call", StringComparison.Ordinal)
+        || body.StartsWith("[external_agent_tool_result", StringComparison.Ordinal);
 
     private static string Get(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value)
