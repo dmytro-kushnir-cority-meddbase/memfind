@@ -16,6 +16,9 @@ internal sealed class ChatItem
     public int Characters;
     public string Preview = "";
     public int[] Tokens = [];
+
+    /// <summary>The whole chunk; kept only by a parse without an embedder (the full-text index).</summary>
+    public string Text = "";
 }
 
 internal sealed class ParseResult
@@ -80,7 +83,7 @@ internal static class Chats
         string relative,
         long from,
         long fromLine,
-        Embedder embedder,
+        Embedder? embedder,
         bool includeAgents
     )
     {
@@ -170,7 +173,7 @@ internal static class Chats
         string relative,
         long number,
         bool includeAgents,
-        Embedder embedder,
+        Embedder? embedder,
         ParseResult result,
         Transcript transcript
     )
@@ -196,10 +199,10 @@ internal static class Chats
                     Line = number,
                     Chunk = i,
                     Preview = chunk.Length <= PreviewChars ? chunk : chunk[..PreviewChars],
-                    Tokens = embedder.Encode(
-                        embedder.Spec.DocPrefix + chunk,
-                        embedder.Spec.ChatMaxTokens
-                    ),
+                    Tokens = embedder is null
+                        ? []
+                        : embedder.Encode(embedder.Spec.DocPrefix + chunk, embedder.Spec.ChatMaxTokens),
+                    Text = embedder is null ? chunk : "",
                 }
             );
         }

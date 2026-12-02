@@ -28,12 +28,13 @@ internal static partial class ContextHook
         + "chat = main session, agent = subagent transcript whose \"user\" is the brief); chat and agent hits are "
         + "speculative (`memfind show <path:line> -c 3` for context):";
 
-    public static int Run(string store, ModelSpec[] specs, RecencyOptions recency, int k, int budgetMs, Stream stdout)
+    public static int Run(string store, ModelSpec[] specs, RecencyOptions recency, int k, int budgetMs, Stream stdout,
+        bool lexical = false, bool hostGpu = false)
     {
         // The host's timeout starts before the runtime does; charge startup against the budget.
         var remaining = TimeSpan.FromMilliseconds(budgetMs) - (DateTime.Now - Process.GetCurrentProcess().StartTime);
         Console.SetError(TextWriter.Null);
-        var work = Task.Run(() => Context(store, specs, recency, k));
+        var work = Task.Run(() => Context(store, specs, recency, k, lexical, hostGpu));
         try
         {
             if (remaining > TimeSpan.Zero && work.Wait(remaining) && work.Result is { } context)
@@ -112,7 +113,8 @@ internal static partial class ContextHook
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool CloseHandle(nint handle);
 
-    private static string? Context(string store, ModelSpec[] specs, RecencyOptions recency, int k)
+    private static string? Context(string store, ModelSpec[] specs, RecencyOptions recency, int k, bool lexical,
+        bool hostGpu)
     {
         // Runs on the work task, so an open stdin is bounded by the caller's deadline.
         string input;
@@ -136,13 +138,15 @@ internal static partial class ContextHook
         var embedders = new Dictionary<ModelSpec, Task<Embedder>>();
         try
         {
-            if (specs.Contains(ModelSpec.Gemma) && Served(query) is { } vector)
-                Embedder.QueryVectors[ModelSpec.Gemma] = vector;
+            foreach (var spec in specs)
+                if (Served(spec, query, hostGpu) is { } vector)
+                    Embedder.QueryVectors[spec] = vector;
             // Prepared guarantees an index per model, so every load can start now and overlap.
             foreach (var spec in specs)
                 Embedder.Preload(embedders, spec);
-            var memories = Index.Hits(store, specs, query, Candidates, embedders) ?? [];
-            var chats = ChatIndex.Hits(store, specs, query, Candidates, embedders) ?? [];
+            // With --fts the BM25 leg only reorders: a hit still needs a model cosine above its floor.
+            var memories = Index.Hits(store, specs, query, Candidates, embedders, lexical) ?? [];
+            var chats = ChatIndex.Hits(store, specs, query, Candidates, embedders, lexical) ?? [];
             return BuildContext(evt, memories, chats, specs, recency, k);
         }
         finally
@@ -152,29 +156,31 @@ internal static partial class ContextHook
             {
                 if (Environment.GetEnvironmentVariable("MEMFIND_HOOK_LOG") is { Length: > 0 } log)
                     File.AppendAllText(log, string.Create(CultureInfo.InvariantCulture,
-                        $"{DateTime.Now:O} gemma={(Embedder.QueryVectors.ContainsKey(ModelSpec.Gemma) ? "host" : _started ?? "local")} ms={(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds:0}\n"));
+                        $"{DateTime.Now:O} {string.Join(' ', specs.Select(s => $"{s.Key}={(Embedder.QueryVectors.ContainsKey(s) ? "host" : Started.GetValueOrDefault(s) ?? "local")}"))} ms={(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds:0}\n"));
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
         }
     }
 
-    private static string? _pipeName;
-    // A host from another exe, other model files or another --threads has another name, so the hook never sees it.
-    internal static string PipeName => _pipeName ??= "memfind-gemma-" + Environment.UserName + "-" + Tag();
+    // A host from another exe, other model files, another --threads or device has another name, so the hook never sees it.
+    internal static string PipeName(ModelSpec spec, bool gpu = false) =>
+        $"memfind-{spec.Key}-{Environment.UserName}-{Tag(spec, gpu)}";
     private const int PipeInstances = 4;
     // Only reached when the pipe exists, i.e. while every instance is busy.
     private const int ConnectMs = 100;
     private const int ReplyMs = 1000;
     // Strict: a lone surrogate must not reach the host as U+FFFD and embed a different text.
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
-    private static string? _started;
+    private static readonly Dictionary<ModelSpec, string> Started = [];
 
-    private static string Tag()
+    private static string Tag(ModelSpec spec, bool gpu)
     {
         var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "memfind",
-            ModelSpec.Gemma.Name);
+            spec.Name);
         var key = new StringBuilder(Embedder.BuildInfo()).Append('|').Append(Embedder.QueryThreads);
-        foreach (var file in ModelSpec.Gemma.Files.Select(f => Path.Combine(dir, f.File)).Append(Environment.ProcessPath!))
+        if (gpu)
+            key.Append("|cuda");
+        foreach (var file in spec.Files.Select(f => Path.Combine(dir, f.File)).Append(Environment.ProcessPath!))
         {
             var info = new FileInfo(file);
             key.Append('|').Append(info.Exists ? info.Length : -1).Append('|').Append(info.LastWriteTimeUtc.Ticks);
@@ -182,13 +188,14 @@ internal static partial class ContextHook
         return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(key.ToString())))[..12];
     }
 
-    /// <summary>The gemma query vector from a running `memfind serve`, or null to embed in-process.</summary>
-    private static float[]? Served(string query)
+    /// <summary>The query vector from a running `memfind serve` for this model, or null to embed in-process.</summary>
+    private static float[]? Served(ModelSpec spec, string query, bool gpu)
     {
         try
         {
+            var name = PipeName(spec, gpu);
             // Listing \\.\pipe\ does not open the pipe, so it costs the host no instance.
-            if (!Directory.EnumerateFiles(@"\\.\pipe\", PipeName).Any())
+            if (!Directory.EnumerateFiles(@"\\.\pipe\", name).Any())
             {
                 var spawn = Stopwatch.StartNew();
                 // Process.Start always inherits handles, and a host holding the hook's stdout would stall
@@ -197,18 +204,18 @@ internal static partial class ContextHook
                 // Same --threads, so the host lands on this hook's tag; the exe's folder, so it never pins the
                 // hook's working directory.
                 if (CreateProcess(null, string.Create(CultureInfo.InvariantCulture,
-                            $"\"{Environment.ProcessPath}\" serve --threads {Embedder.QueryThreads}\0").ToCharArray(),
+                            $"\"{Environment.ProcessPath}\" serve --model {spec.Key} --threads {Embedder.QueryThreads}{(gpu ? " --gpu" : "")}\0").ToCharArray(),
                         0, 0, false, DetachedProcess | CreateNewProcessGroup, 0,
                         Path.GetDirectoryName(Environment.ProcessPath), startup, out var created))
                 {
                     CloseHandle(created.Process);
                     CloseHandle(created.Thread);
-                    _started = string.Create(CultureInfo.InvariantCulture, $"started({spawn.ElapsedMilliseconds}ms)");
+                    Started[spec] = string.Create(CultureInfo.InvariantCulture, $"started({spawn.ElapsedMilliseconds}ms)");
                 }
                 return null;
             }
             var text = StrictUtf8.GetBytes(query);
-            using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
+            using var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut,
                 PipeOptions.CurrentUserOnly | PipeOptions.Asynchronous);
             pipe.Connect(ConnectMs);
             var message = new byte[4 + text.Length];
@@ -216,7 +223,7 @@ internal static partial class ContextHook
             text.CopyTo(message, 4);
             using var reply = new CancellationTokenSource(ReplyMs);
             pipe.WriteAsync(message, reply.Token).AsTask().GetAwaiter().GetResult();
-            var bytes = new byte[ModelSpec.Gemma.Dim * sizeof(float)];
+            var bytes = new byte[spec.Dim * sizeof(float)];
             pipe.ReadExactlyAsync(bytes, reply.Token).AsTask().GetAwaiter().GetResult();
             return MemoryMarshal.Cast<byte, float>(bytes).ToArray();
         }
@@ -226,11 +233,15 @@ internal static partial class ContextHook
         }
     }
 
-    /// <summary>Holds gemma's query session and answers <see cref="Served"/> until idle for <paramref name="idleMinutes"/>.</summary>
-    public static int Serve(int idleMinutes)
+    /// <summary>
+    /// Holds one model's query session (gemma unless --model names another; on CUDA with --gpu) and answers
+    /// <see cref="Served"/> until idle for <paramref name="idleMinutes"/>.
+    /// </summary>
+    public static int Serve(int idleMinutes, ModelSpec spec, bool gpu)
     {
+        var name = PipeName(spec, gpu);
         // One host per tag; a second one, e.g. from concurrent hooks, leaves quietly.
-        using var single = new Mutex(false, @"Local\" + PipeName);
+        using var single = new Mutex(false, @"Local\" + name);
         try
         {
             if (!single.WaitOne(0))
@@ -238,8 +249,8 @@ internal static partial class ContextHook
         }
         catch (AbandonedMutexException) { }
 
-        // The hook's own load path, so a served vector matches an in-process one bit for bit.
-        var embedder = Embedder.Load(ModelSpec.Gemma, query: true);
+        // The hook's own load path, so a served CPU vector matches an in-process one bit for bit.
+        var embedder = Embedder.Load(spec, gpu, query: true);
         var last = Environment.TickCount64;
         for (var i = 0; i < PipeInstances; i++)
             new Thread(() =>
@@ -249,7 +260,7 @@ internal static partial class ContextHook
                 {
                     try
                     {
-                        using var pipe = new NamedPipeServerStream(PipeName, PipeDirection.InOut, PipeInstances,
+                        using var pipe = new NamedPipeServerStream(name, PipeDirection.InOut, PipeInstances,
                             PipeTransmissionMode.Byte, PipeOptions.CurrentUserOnly);
                         pipe.WaitForConnection();
                         pipe.ReadExactly(length);

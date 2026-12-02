@@ -532,11 +532,7 @@ internal static class ChatIndex
         var vec = VecPath(root, spec);
         if (!File.Exists(vec) || new FileInfo(vec).Length == 0)
         {
-            Console.Error.WriteLine(
-                spec.Suffix.Length == 0
-                    ? "no chat index — run: memfind index --chats-only"
-                    : $"no {spec.Key} chat index — run: memfind index --model {spec.Key} --chats-only"
-            );
+            Console.Error.WriteLine($"no {spec.Key} chat index — run: memfind index --model {spec.Key} --chats-only");
             return null;
         }
 
@@ -597,35 +593,34 @@ internal static class ChatIndex
 
             using var document = JsonDocument.Parse(line);
             var element = document.RootElement;
-            var file = Get(element, "file");
-            var slug = System.IO.Path.GetFileName(Get(element, "cwd"));
-            var session = Get(element, "session");
-            var ts = Get(element, "ts");
-            var time = DateTimeOffset.TryParse(ts, out var parsed)
-                ? parsed.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
-                : ts;
-
             rows.Add(
-                new Row(
+                MakeRow(
                     Get(element, "source"),
                     score,
-                    file,
+                    Get(element, "file"),
                     GetNumber(element, "line"),
                     Get(element, "uuid"),
                     (int)GetNumber(element, "chunk"),
-                    session,
+                    Get(element, "session"),
                     Get(element, "cwd"),
                     Get(element, "role"),
-                    ts,
-                    slug,
-                    session.Length >= 8 ? session[..8] : session,
-                    time,
+                    Get(element, "ts"),
                     Get(element, "text")
                 )
             );
         }
 
         return rows;
+    }
+
+    internal static Row MakeRow(string source, float score, string file, long line, string uuid, int chunk,
+        string session, string cwd, string role, string ts, string text)
+    {
+        var time = DateTimeOffset.TryParse(ts, out var parsed)
+            ? parsed.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+            : ts;
+        return new Row(source, score, file, line, uuid, chunk, session, cwd, role, ts,
+            System.IO.Path.GetFileName(cwd), session.Length >= 8 ? session[..8] : session, time, text);
     }
 
     public static int Search(
@@ -635,10 +630,11 @@ internal static class ChatIndex
         int k,
         bool json,
         Dictionary<ModelSpec, Task<Embedder>> embedders,
-        Stream stdout
+        Stream stdout,
+        bool lexical = false
     )
     {
-        var hits = Hits(root, specs, query, k, embedders);
+        var hits = Hits(root, specs, query, k, embedders, lexical);
         if (hits is null)
             return 1;
 
@@ -659,16 +655,21 @@ internal static class ChatIndex
         return 0;
     }
 
-    /// <summary>The top k chat items: one model's cosines, or the RRF fusion of each model's top 3k (with legs).</summary>
+    /// <summary>
+    /// The top k chat items: one model's cosines, or the RRF fusion of each leg's top 3k (with legs). With
+    /// <paramref name="lexical"/> the BM25 ranking of the full text is one more leg, weighted by Index.LexicalWeight.
+    /// </summary>
     public static List<(Row Row, float Score, List<Index.Leg>? Legs)>? Hits(
         string root,
         ModelSpec[] specs,
         string query,
         int k,
-        Dictionary<ModelSpec, Task<Embedder>> embedders
+        Dictionary<ModelSpec, Task<Embedder>> embedders,
+        bool lexical = false
     )
     {
-        if (specs.Length == 1)
+        var text = lexical ? TextIndex.ChatRows(root, query, 3 * k) : [];
+        if (specs.Length == 1 && text.Count == 0)
             return Rows(root, specs[0], query, k, embedders)
                 ?.Select(r => (r, r.Score, (List<Index.Leg>?)null)).ToList();
 
@@ -698,6 +699,16 @@ internal static class ChatIndex
 
         if (legs == 0)
             return null;
+
+        for (var rank = 1; rank <= text.Count; rank++)
+        {
+            var row = text[rank - 1];
+            var key = (row.Path, row.Line, row.Chunk);
+            if (!fused.TryGetValue(key, out var entry))
+                entry = (row, 0f, []);
+            entry.Legs.Add(new Index.Leg("fts", row.Score, rank));
+            fused[key] = (entry.Row, entry.Score + Index.LexicalWeight / (Index.RrfK + rank), entry.Legs);
+        }
 
         return fused
             .Values.OrderByDescending(h => h.Score)

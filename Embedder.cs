@@ -5,18 +5,6 @@ using Microsoft.ML.Tokenizers;
 
 namespace MemFind;
 
-internal enum Pooling
-{
-    Cls,
-    Pooled,
-}
-
-internal enum TokenizerKind
-{
-    WordPiece,
-    SentencePiece,
-}
-
 /// <summary>
 /// One embedding model: what to fetch, how to tokenize, which output tensor carries the embedding.
 /// Read from here, never probed off the session — a model that also exposes an unpooled tensor
@@ -31,46 +19,17 @@ internal sealed record ModelSpec(
     int ChatMaxTokens,
     string QueryPrefix,
     string DocPrefix,
-    Pooling Pooling,
-    TokenizerKind Tokenizer,
     string TokenizerFile,
-    string TokenizerSibling,
     int PadId,
     int SepId,
     string OutputName,
     string ModelFile,
     (string Url, string File)[] Files,
-    double Floor
+    double Floor,
+    bool AddEos = false,
+    string[]? Sha256 = null
 )
 {
-    public static readonly ModelSpec Bge = new(
-        Key: "bge",
-        Name: "bge-small-en-v1.5-int8",
-        Suffix: "",
-        Dim: 384,
-        MaxTokens: 512,
-        ChatMaxTokens: 256,
-        QueryPrefix: "Represent this sentence for searching relevant passages: ",
-        DocPrefix: "",
-        Pooling: Pooling.Cls,
-        Tokenizer: TokenizerKind.WordPiece,
-        TokenizerFile: "vocab.txt",
-        TokenizerSibling: "bge-small-en-v1.5",
-        PadId: 0,
-        SepId: 102,
-        OutputName: "last_hidden_state",
-        ModelFile: "model.onnx",
-        Files:
-        [
-            (
-                "https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/onnx/model_quantized.onnx",
-                "model.onnx"
-            ),
-            ("https://huggingface.co/Xenova/bge-small-en-v1.5/resolve/main/vocab.txt", "vocab.txt"),
-        ],
-        Floor: 0.70
-    );
-
     public static readonly ModelSpec Gemma = new(
         Key: "gemma",
         Name: "embeddinggemma-300m-int8",
@@ -80,10 +39,7 @@ internal sealed record ModelSpec(
         ChatMaxTokens: 256,
         QueryPrefix: "task: search result | query: ",
         DocPrefix: "title: none | text: ",
-        Pooling: Pooling.Pooled,
-        Tokenizer: TokenizerKind.SentencePiece,
         TokenizerFile: "tokenizer.model",
-        TokenizerSibling: "",
         PadId: 0,
         SepId: 1,
         OutputName: "sentence_embedding",
@@ -108,25 +64,83 @@ internal sealed record ModelSpec(
         Floor: 0.38
     );
 
-    public static readonly ModelSpec Default = Bge;
+    /// <summary>
+    /// EmbeddingGemma 2 (google/embeddinggemma-2, Apache-2.0), text path only: the int8 ONNX conversion by
+    /// onnx-community, pinned to one revision and checked by SHA-256, with Google's own tokenizer. Its
+    /// tokenizer appends EOS: token ids then match llama.cpp's GGUF build exactly and the vectors agree at cosine 0.9999.
+    /// </summary>
+    public static readonly ModelSpec Gemma2 = new(
+        Key: "gemma2",
+        Name: "embeddinggemma-2-int8",
+        Suffix: ".gemma2",
+        Dim: 768,
+        MaxTokens: 512,
+        ChatMaxTokens: 256,
+        QueryPrefix: "task: search result | query: ",
+        DocPrefix: "title: none | text: ",
+        TokenizerFile: "tokenizer.model",
+        PadId: 0,
+        SepId: 1,
+        OutputName: "sentence_embedding",
+        ModelFile: "model_quantized.onnx",
+        Files:
+        [
+            (
+                "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/daa72c51243991dfcaf9f9137d2c573d8f7790c0/onnx/model_quantized.onnx",
+                "model_quantized.onnx"
+            ),
+            (
+                "https://huggingface.co/onnx-community/embeddinggemma-2-ONNX/resolve/daa72c51243991dfcaf9f9137d2c573d8f7790c0/onnx/model_quantized.onnx_data",
+                "model_quantized.onnx_data"
+            ),
+            (
+                "https://huggingface.co/google/embeddinggemma-2/resolve/f9972ac22e696a105c482202646979e33e4b5a1e/tokenizer.model",
+                "tokenizer.model"
+            ),
+        ],
+        // The null p99.5 (non-label prompt x memory pairs, 256 replay prompts), as docs/rag.md records; its
+        // cosines sit far higher than gemma's.
+        Floor: 0.74,
+        AddEos: true,
+        Sha256:
+        [
+            "d06edd601f851c633a2519304cbeb8dc6170d7ceb61b436625c17fb9b6e74953",
+            "278a7ff1248c3618e4bd11a607fc54f7bdc7778854230f3956d3f86bd9db4f3b",
+            "e594c8a90eb08d8bda498ff4747977dc827ae0c3c56b5c0d41a605a22d02ef03",
+        ]
+    );
+
+    public static readonly ModelSpec Default = Gemma;
 
     /// <summary>Every model, in CLI order.</summary>
-    public static readonly ModelSpec[] All = [Bge, Gemma];
-
-    /// <summary>One per distinct set of index files on disk; bge and bge-fp32 share theirs.</summary>
-    public static readonly ModelSpec[] Indexes = [Bge, Gemma];
+    public static readonly ModelSpec[] All = [Gemma, Gemma2];
 
     public static string Keys => string.Join('|', All.Select(m => m.Key));
 
     public static ModelSpec? ByKey(string key) => All.FirstOrDefault(m => m.Key == key);
 
     public static ModelSpec? ByName(string name) => All.FirstOrDefault(m => m.Name == name);
+
+    /// <summary>A document passage with its title: gemma's "title: ... | text: ..." prompt.</summary>
+    public string Document(string text, string title) =>
+        title.Length == 0 ? DocPrefix + text : $"title: {title} | text: {text}";
 }
 
 internal sealed class Embedder : IDisposable
 {
     public static bool AllowDownloads { get; set; } = true;
-    public const int BatchSize = 64;
+    /// <summary>Sequences per Run on the CPU; MEMFIND_BATCH overrides it and GpuBatchSize.</summary>
+    public static readonly int BatchSize =
+        int.TryParse(Environment.GetEnvironmentVariable("MEMFIND_BATCH"), out var batch) && batch > 0 ? batch : 64;
+
+    /// <summary>
+    /// Sequences per Run on CUDA. Measured on an 8 GB RTX 5060, 512-token passages: EmbeddingGemma 2 int8 ran
+    /// at 16.5 passages/s with 64 per batch (device memory overflows into shared memory) and 69 with 16.
+    /// </summary>
+    public static readonly int GpuBatchSize =
+        int.TryParse(Environment.GetEnvironmentVariable("MEMFIND_BATCH"), out var gpuBatch) && gpuBatch > 0 ? gpuBatch : 16;
+
+    private int _batch = BatchSize;
 
     private static int _threads = Math.Max(1, Environment.ProcessorCount / 2);
     private static int _queryThreads = 4;
@@ -140,15 +154,13 @@ internal sealed class Embedder : IDisposable
 
     public static int QueryThreads => _queryThreads;
 
-    /// <summary>
-    /// BertTokenizer hides the base truncating overload with one that adds [CLS]/[SEP], so the two
-    /// tokenizers are bound at their own type and reached through this, never through Tokenizer.
-    /// </summary>
     private delegate IReadOnlyList<int> Encoder(string text, int maxTokens, out int charsConsumed);
 
     private readonly InferenceSession _session;
     private readonly ThreadLocal<Encoder> _tokenizers;
     private readonly string[] _inputNames;
+    // Inputs of other modalities (EmbeddingGemma 2's image/video/audio features), fed as empty tensors.
+    private readonly (string Name, int[] Dims)[] _emptyInputs;
     private readonly string _outputName;
     private readonly int _sepId;
     private readonly int _padId;
@@ -168,18 +180,11 @@ internal sealed class Embedder : IDisposable
         _tokenizers = new ThreadLocal<Encoder>(
             () =>
             {
-                if (spec.Tokenizer == TokenizerKind.WordPiece)
-                {
-                    var bert = BertTokenizer.Create(tokenizerPath);
-                    return (string text, int maxTokens, out int charsConsumed) =>
-                        bert.EncodeToIds(text, maxTokens, out _, out charsConsumed);
-                }
-
                 using var stream = File.OpenRead(tokenizerPath);
                 var sentencePiece = SentencePieceTokenizer.Create(
                     stream,
                     addBeginningOfSentence: true,
-                    addEndOfSentence: false
+                    addEndOfSentence: spec.AddEos
                 );
                 return (string text, int maxTokens, out int charsConsumed) =>
                     sentencePiece.EncodeToIds(text, maxTokens, out _, out charsConsumed);
@@ -193,6 +198,13 @@ internal sealed class Embedder : IDisposable
             throw new InvalidOperationException(
                 "model exposes none of input_ids/attention_mask/token_type_ids"
             );
+        _emptyInputs = session.InputMetadata
+            .Where(input => !wanted.Contains(input.Key))
+            .Select(input => input.Value.ElementDataType == TensorElementType.Float && input.Value.Dimensions.Count(d => d < 0) == 1
+                ? (input.Key, input.Value.Dimensions.Select(d => Math.Max(d, 0)).ToArray())
+                : throw new InvalidOperationException(
+                    $"model input {input.Key} ({input.Value.ElementDataType} [{string.Join(',', input.Value.Dimensions)}]) is not supported"))
+            .ToArray();
 
         _outputName = spec.OutputName;
         _sepId = spec.SepId;
@@ -247,13 +259,11 @@ internal sealed class Embedder : IDisposable
         var dir = Path.Combine(root, spec.Name);
         Directory.CreateDirectory(dir);
 
-        foreach (var (url, name) in spec.Files)
+        for (var i = 0; i < spec.Files.Length; i++)
         {
+            var (url, name) = spec.Files[i];
             var path = Path.Combine(dir, name);
-            if (name == spec.TokenizerFile && spec.TokenizerSibling.Length > 0)
-                EnsureVocab(path, Path.Combine(root, spec.TokenizerSibling, name), url);
-            else
-                EnsureFile(path, url);
+            EnsureFile(path, url, spec.Sha256?[i]);
         }
 
         var threads = query ? _queryThreads : Threads;
@@ -267,74 +277,17 @@ internal sealed class Embedder : IDisposable
         if (query)
             options.AddSessionConfigEntry("session.disable_prepacking", "1");
 
-        if (gpu && TryEnableCuda(options))
-            Console.Error.WriteLine("cuda enabled");
+        var cuda = gpu && TryEnableCuda(options);
+        if (cuda)
+            Console.Error.WriteLine($"cuda enabled, batch {GpuBatchSize}");
 
         var model = Path.Combine(dir, spec.ModelFile);
         return new Embedder(
             spec,
-            query && !gpu && !spec.Files.Any(f => f.File.EndsWith(".onnx_data"))
-                ? LoadOptimized(model, options)
-                : new InferenceSession(model, options),
+            new InferenceSession(model, options),
             threads,
             Path.Combine(dir, spec.TokenizerFile)
-        );
-    }
-
-    /// <summary>
-    /// Loads model.optimized.onnx when model.optimized.key matches, else optimises the model and
-    /// saves both. memfind-rs reads and writes the same two files.
-    /// </summary>
-    private static InferenceSession LoadOptimized(string model, SessionOptions options)
-    {
-        var graph = Path.Combine(Path.GetDirectoryName(model)!, "model.optimized.onnx");
-        var keyPath = Path.ChangeExtension(graph, ".key");
-        var source = new FileInfo(model);
-        var key =
-            $"{source.Length} bytes, modified {(source.LastWriteTimeUtc - DateTime.UnixEpoch).Ticks * 100} ns, {BuildInfo()}";
-
-        try
-        {
-            if (File.Exists(keyPath) && File.Exists(graph) && File.ReadAllText(keyPath) == key)
-            {
-                options.GraphOptimizationLevel = GraphOptimizationLevel.ORT_DISABLE_ALL;
-                return new InferenceSession(graph, options);
-            }
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
-
-        var partial = Path.ChangeExtension(graph, $".{Environment.ProcessId}.tmp");
-        options.OptimizedModelFilePath = partial;
-        // ORT warns that a graph saved at this level is tied to this CPU; the cache never leaves it.
-        options.LogSeverityLevel = OrtLoggingLevel.ORT_LOGGING_LEVEL_ERROR;
-        InferenceSession session;
-        try
-        {
-            session = new InferenceSession(model, options);
-        }
-        catch (Exception)
-        {
-            // An unwritable cache fails the session, and ORT codes the managed wrapper cannot map
-            // surface as KeyNotFoundException; a real model error recurs on this second load.
-            options.OptimizedModelFilePath = "";
-            return new InferenceSession(model, options);
-        }
-
-        try
-        {
-            File.Move(partial, graph, overwrite: true);
-            File.WriteAllText(keyPath, key);
-        }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
-        {
-            try
-            {
-                File.Delete(partial);
-            }
-            catch (Exception f) when (f is IOException or UnauthorizedAccessException) { }
-        }
-
-        return session;
+        ) { _batch = cuda ? GpuBatchSize : BatchSize };
     }
 
     [DllImport("onnxruntime")]
@@ -381,10 +334,16 @@ internal sealed class Embedder : IDisposable
             [@"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"]
         );
 
-        if (cudnn is null || cuda is null)
+        // What onnxruntime_providers_cuda.dll (ORT 1.30, CUDA 13) imports; one missing fails the provider.
+        var missing = CudaLibraries.Where(dll => !File.Exists(Path.Combine(cuda ?? "", dll))).ToList();
+        if (cudnn is null)
+            missing.Add("cudnn64_9.dll");
+        if (cudnn is null || cuda is null || missing.Count > 0)
         {
             Console.Error.WriteLine(
-                $"cuda unavailable ({(cudnn is null ? "cudnn64_9.dll" : "cudart64_13.dll")} not found), using cpu"
+                $"WARNING: --gpu asked for, but CUDA is unavailable: {string.Join(", ", missing)} not found "
+                    + $"(searched %MEMFIND_CUDA%, CUDA toolkit {cuda ?? "(none)"}; %MEMFIND_CUDNN%, "
+                    + $"%LOCALAPPDATA%\\memfind\\cudnn, C:\\Tools). Embedding on the CPU."
             );
             return false;
         }
@@ -403,10 +362,12 @@ internal sealed class Embedder : IDisposable
         }
         catch (Exception e)
         {
-            Console.Error.WriteLine($"cuda unavailable ({e.GetType().Name}), using cpu");
+            Console.Error.WriteLine($"WARNING: --gpu asked for, but the CUDA provider did not load ({e.GetType().Name}: {e.Message}). Embedding on the CPU.");
             return false;
         }
     }
+
+    private static readonly string[] CudaLibraries = ["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "cufft64_12.dll"];
 
     private static string? FindDirectory(string? preferred, string marker, string[] roots)
     {
@@ -430,21 +391,7 @@ internal sealed class Embedder : IDisposable
         return null;
     }
 
-    private static void EnsureVocab(string path, string sibling, string url)
-    {
-        if (File.Exists(path) && new FileInfo(path).Length > 0)
-            return;
-
-        if (File.Exists(sibling) && new FileInfo(sibling).Length > 0)
-        {
-            File.Copy(sibling, path);
-            return;
-        }
-
-        EnsureFile(path, url);
-    }
-
-    private static void EnsureFile(string path, string url)
+    private static void EnsureFile(string path, string url, string? sha256 = null)
     {
         if (File.Exists(path) && new FileInfo(path).Length > 0)
             return;
@@ -491,6 +438,17 @@ internal sealed class Embedder : IDisposable
             }
         }
 
+        if (sha256 is not null)
+        {
+            string actual;
+            using (var stream = File.OpenRead(tmp))
+                actual = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(stream));
+            if (actual != sha256)
+            {
+                File.Delete(tmp);
+                throw new InvalidDataException($"{Path.GetFileName(path)} from {url} has SHA-256 {actual}, expected {sha256}");
+            }
+        }
         File.Move(tmp, path, overwrite: true);
         Console.Error.WriteLine($"  saved {path}");
     }
@@ -541,14 +499,14 @@ internal sealed class Embedder : IDisposable
             order[i] = i;
         Array.Sort(order, (a, b) => tokens[a].Length.CompareTo(tokens[b].Length));
 
-        var batch = new int[BatchSize][];
-        var pooled = new float[BatchSize * Dim];
+        var batch = new int[_batch][];
+        var pooled = new float[_batch * Dim];
         var done = 0;
         long chars = 0;
 
-        for (var from = 0; from < order.Length; from += BatchSize)
+        for (var from = 0; from < order.Length; from += _batch)
         {
-            var count = Math.Min(BatchSize, order.Length - from);
+            var count = Math.Min(_batch, order.Length - from);
             for (var i = 0; i < count; i++)
                 batch[i] = tokens[order[from + i]];
 
@@ -613,19 +571,18 @@ internal sealed class Embedder : IDisposable
             }
             inputs.Add(NamedOnnxValue.CreateFromTensor(name, new DenseTensor<long>(data, dims)));
         }
+        foreach (var (name, empty) in _emptyInputs)
+            inputs.Add(NamedOnnxValue.CreateFromTensor(name, new DenseTensor<float>(Array.Empty<float>(), empty)));
 
         using var results = session.Run(inputs, new[] { _outputName });
         var tensor = results.First().AsTensor<float>();
-
-        // Cls reads row 0 of a [batch, seq, dim] tensor; Pooled is already [batch, dim].
-        var stride = Spec.Pooling == Pooling.Cls ? maxLen * Dim : Dim;
 
         if (tensor is DenseTensor<float> dense)
         {
             var span = dense.Buffer.Span;
             for (var i = 0; i < count; i++)
             {
-                var row = span.Slice(i * stride, Dim);
+                var row = span.Slice(i * Dim, Dim);
                 row.CopyTo(destination.AsSpan((destinationIndex + i) * Dim, Dim));
             }
         }
@@ -633,8 +590,7 @@ internal sealed class Embedder : IDisposable
         {
             for (var i = 0; i < count; i++)
             for (var j = 0; j < Dim; j++)
-                destination[(destinationIndex + i) * Dim + j] =
-                    Spec.Pooling == Pooling.Cls ? tensor[i, 0, j] : tensor[i, j];
+                destination[(destinationIndex + i) * Dim + j] = tensor[i, j];
         }
 
         for (var i = 0; i < count; i++)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end CLI checks with real bge embeddings and isolated fixtures.
+"""End-to-end CLI checks with real gemma embeddings and isolated fixtures.
 Run after dotnet build -c Release: python3 tests/smoke.py
 """
 import json
@@ -111,19 +111,19 @@ with tempfile.TemporaryDirectory(prefix="memfind-smoke-") as directory:
     run("index", "--memory-only")
     assert rows("stats")[0]["memories"] == 4
     # A default query remains useful when only one source has an index.
-    index_path = store / ".memfind/index.json"
+    index_path = store / ".memfind/index.gemma.json"
     memory_index = index_path.read_bytes()
     index_path.unlink()
     assert all(h["source"] != "memory" for h in rows("bread"))
     run("bread", "--memories", code=1)
     index_path.write_bytes(memory_index)
-    vec = store / ".memfind/chats.vec"
+    vec = store / ".memfind/chats.gemma.vec"
     vec.rename(vec.with_suffix(".backup"))
     assert all(h["source"] == "memory" for h in rows("bread"))
     run("bread", "--chats", code=1)
     vec.with_suffix(".backup").rename(vec)
     # Old metadata must be refused, then rebuilt with source tags and absolute paths.
-    state_path = store / ".memfind/chats.state.json"
+    state_path = store / ".memfind/chats.gemma.state.json"
     state = json.loads(state_path.read_text())
     state["metaVersion"] = 2
     state_path.write_text(json.dumps(state))
@@ -155,7 +155,7 @@ with tempfile.TemporaryDirectory(prefix="memfind-smoke-") as directory:
     assert {h["source"] for h in rows("bread", "--chats", "-k", "20", *other)} <= {"codex", "codex-agent"}
     # An index state written before --sources existed means both, and is not rebuilt.
     run("index", *other)
-    state_path = root / "sources-store/.memfind/chats.state.json"
+    state_path = root / "sources-store/.memfind/chats.gemma.state.json"
     state = json.loads(state_path.read_text())
     del state["sources"]
     state_path.write_text(json.dumps(state))
@@ -165,8 +165,8 @@ with tempfile.TemporaryDirectory(prefix="memfind-smoke-") as directory:
         run("index", "--sources", bad, *other, code=2)
     run("index", "--sources", *other, code=2)
     run("index", "--sources", "claude", "--claude-projects", str(root / "absent"), *other, code=1)
-    fused = rows("bread", "--model", "both", "-k", "20")
-    assert all(h["models"][0]["model"] == "bge" for h in fused)
+    fused = rows("bread", "--model", "gemma,gemma2", "-k", "20")
+    assert all(h["models"][0]["model"] == "gemma" for h in fused)
     missing = root / "missing"
     run("query", "--codex-sessions", str(missing), "--claude-projects", str(missing), "--chats")
     # Check environment-based defaults without touching actual user histories.

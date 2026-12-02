@@ -31,7 +31,7 @@ Directory.CreateDirectory(root);
 try
 {
     ModelSpec[] gemma = [ModelSpec.Gemma];
-    ModelSpec[] both = ModelSpec.Indexes;
+    ModelSpec[] both = [ModelSpec.Gemma, ModelSpec.Gemma2];
     var off = new RecencyOptions { Boost = 0 };
     var decay = new RecencyOptions();
     var current = Path.Combine(root, "current.jsonl");
@@ -155,8 +155,8 @@ try
 
     var fusedOldMemory = Memory("fused-old.md", "older fused memory", .032f, timestamp: now.AddYears(-20));
     var fusedFreshMemory = Memory("fused-fresh.md", "fresh fused memory", .0318f, timestamp: now);
-    fusedOldMemory.Legs = Legs(("gemma", .65f, 1), ("bge", .72f, 1));
-    fusedFreshMemory.Legs = Legs(("gemma", .63f, 2), ("bge", .71f, 2));
+    fusedOldMemory.Legs = Legs(("gemma", .65f, 1), ("gemma2", .76f, 1));
+    fusedFreshMemory.Legs = Legs(("gemma", .63f, 2), ("gemma2", .75f, 2));
     context = Build(both, memories: [fusedFreshMemory, fusedOldMemory], recency: decay, now: now)!;
     Check(context.IndexOf("older fused memory", StringComparison.Ordinal) < context.IndexOf("fresh fused memory", StringComparison.Ordinal), "fused memories never get freshness");
 
@@ -164,18 +164,18 @@ try
     context = Build(both, chats:
     [
         Chat("g", "gemma leg only", .0164f, legs: Legs(("gemma", .40f, 1))),
-        Chat("b", "bge leg only", .0164f, legs: Legs(("bge", .65f, 1))),
+        Chat("b", "gemma2 leg only", .0164f, legs: Legs(("gemma2", .65f, 1))),
     ])!;
-    Check(context.Contains("gemma leg only") && !context.Contains("bge leg only"), "each leg is gated by its own floor");
-    Check(ContextHook.Similarity(.0325f, Legs(("bge", .72f, 1), ("gemma", .30f, 2)), both) == .72f, "similarity is the best passing cosine");
-    Check(ContextHook.Similarity(.0325f, Legs(("bge", .65f, 1), ("gemma", .40f, 2)), both) == .40f, "a leg under its own floor never supplies the similarity");
+    Check(context.Contains("gemma leg only") && !context.Contains("gemma2 leg only"), "each leg is gated by its own floor");
+    Check(ContextHook.Similarity(.0325f, Legs(("gemma2", .76f, 1), ("gemma", .30f, 2)), both) == .76f, "similarity is the best passing cosine");
+    Check(ContextHook.Similarity(.0325f, Legs(("gemma2", .65f, 1), ("gemma", .40f, 2)), both) == .40f, "a leg under its own floor never supplies the similarity");
     context = Build(both, chats:
     [
-        Chat("low", "lower rrf higher cosine", .0164f, legs: Legs(("bge", .95f, 1))),
-        Chat("high", "higher rrf", .0325f, legs: Legs(("bge", .71f, 1), ("gemma", .39f, 1))),
+        Chat("low", "lower rrf higher cosine", .0164f, legs: Legs(("gemma2", .95f, 1))),
+        Chat("high", "higher rrf", .0325f, legs: Legs(("gemma2", .75f, 1), ("gemma", .39f, 1))),
     ])!;
     Check(context.IndexOf("higher rrf", StringComparison.Ordinal) < context.IndexOf("lower rrf higher cosine", StringComparison.Ordinal), "fused order follows RRF score");
-    Check(context.Contains("  0.71  codex   high:17"), "fused line prints the gate cosine, not RRF");
+    Check(context.Contains("  0.75  codex   high:17"), "fused line prints the gate cosine, not RRF");
     Check(Build(both, chats: [Chat("a", "unfused", .9f)]) is null, "fused selection needs legs");
 
     string? Build(ModelSpec[]? specs = null,
@@ -235,12 +235,12 @@ try
         File.WriteAllText(path, "fixture");
     }
     Check(!ContextHook.Prepared(cache, root, both), "every selected model must have its files");
-    var bgeCache = Path.Combine(cache, ModelSpec.Bge.Name);
-    Directory.CreateDirectory(bgeCache);
-    foreach (var file in ModelSpec.Bge.Files)
-        File.WriteAllText(Path.Combine(bgeCache, file.File), "fixture");
+    var gemma2Cache = Path.Combine(cache, ModelSpec.Gemma2.Name);
+    Directory.CreateDirectory(gemma2Cache);
+    foreach (var file in ModelSpec.Gemma2.Files)
+        File.WriteAllText(Path.Combine(gemma2Cache, file.File), "fixture");
     Check(!ContextHook.Prepared(cache, root, both), "every selected model must have its own index");
-    File.WriteAllText(ChatIndex.VecPath(root, ModelSpec.Bge), "fixture");
+    File.WriteAllText(ChatIndex.VecPath(root, ModelSpec.Gemma2), "fixture");
     Check(ContextHook.Prepared(cache, root, both), "both models prepared");
 
     // Deadline: stdin held open blocks the work, so only the budget can end the process.
@@ -265,7 +265,54 @@ try
         finally { if (!skipWorker.HasExited) skipWorker.Kill(entireProcessTree: true); }
         Check(skipWorker.ExitCode == 0 && await skipWorker.StandardOutput.ReadToEndAsync() == "", "short prompt is skipped");
     }
-    Console.WriteLine("PASS: hook format, gates, recency, metadata-only migration, transcript filtering, store locks, context budgets, offline preflight and deadline exit");
+    // Documents: splitting, front matter, FTS query building, and an incremental full-text round trip.
+    {
+        var rowsText = string.Join("\n", Enumerable.Range(1, 60).Select(i => $"|field{i}|{new string('x', 40)} value {i}|"));
+        var doc = Docs.Parse("---\ntitle: \"Spec \\\\ one\"\nsource_url: \"https://example.invalid/spec\"\ncaptured: 2026-10-01\n---\n"
+            + "# Spec\n\nIntro paragraph long enough to stand alone. " + new string('i', 320) + "\n\n## 4.8 Rules\n\n"
+            + "|Data Path|Description|\n|---|---|\n" + rowsText + "\n\n## Tiny\n\nshort\n\n## Next\n\nAfter the tiny one.\n");
+        Check(doc.Get("title") == "Spec \\ one" && doc.Get("source_url") == "https://example.invalid/spec"
+            && doc.Get("captured") == "2026-10-01", "front matter is read and unquoted");
+        var pieces = doc.Passages.Where(p => p.Heading == "Spec > 4.8 Rules").ToList();
+        Check(pieces.Count >= 2 && pieces.All(p => p.Text.Contains("Data Path") && p.Text.Length <= Docs.MaxChars + 200),
+            "a long table is cut between rows and every piece repeats the header");
+        Check(pieces.Any(p => p.Text.Contains("|field60|")) && pieces.Zip(pieces.Skip(1)).All(x => x.First.LineTo < x.Second.LineFrom + 2),
+            "table pieces keep their own line ranges");
+        Check(doc.Passages.Any(p => p.Text.Contains("short") && p.Text.Contains("After the tiny one.")),
+            "a section under MinChars runs on into the next");
+        Check(Docs.Clean("<td>75870</td><td><p>a &amp; b<br />c</p></td>") == "75870 | a & b\nc", "tags and entities are removed");
+
+        Check(Docs.Clean("Must be set to**Y**(authorised); exceed**14**Services") == "Must be set to Y (authorised); exceed 14 Services",
+            "bold marks leave a word boundary");
+        Check(Db.Match("submissionAuthorityInd") == "\"submissionauthorityind\"", "identifier is one quoted term");
+        Check(Db.Match("see MN.1.1 and \"x\" OR NEAR(") == "\"see\" OR \"mn 1 1\" OR \"x\" OR \"near\"",
+            "inner punctuation makes a phrase, stopwords drop, FTS syntax is inert");
+        Check(Db.Match("the of and") is null, "only stopwords gives no full-text leg");
+
+        var docsRoot = Path.Combine(root, "docs-store");
+        var folder = Path.Combine(root, "docs-src");
+        Directory.CreateDirectory(Path.Combine(folder, "sub"));
+        Directory.CreateDirectory(Path.Combine(folder, ".hidden"));
+        File.WriteAllText(Path.Combine(folder, "sub", "a.md"), "---\ntitle: A\nsource_url: https://example.invalid/a\ncaptured: 2026-11-01\n---\n# A\n\nThe field submissionAuthorityInd must be Y.\n");
+        File.WriteAllText(Path.Combine(folder, ".hidden", "skip.md"), "# Hidden\n\nsubmissionAuthorityInd hidden\n");
+        Check(DocIndex.Add(docsRoot, "spec", folder) == 0 && DocIndex.Add(docsRoot, "bad name", folder) == 2, "collection names");
+        Check(DocIndex.Build(docsRoot, null, [], false, false) == 0, "documents index without a model");
+        var none = new Dictionary<ModelSpec, Task<Embedder>>();
+        var hit = DocIndex.Hits(docsRoot, [], "submissionAuthorityInd", 5, "spec", true, none)!;
+        var shown = DocIndex.Rows(docsRoot, hit);
+        Check(shown.Count == 1 && shown[0].Path == "sub/a.md" && shown[0].LineFrom == 6 && shown[0].LineTo == 8
+            && shown[0].SourceUrl == "https://example.invalid/a" && shown[0].Captured == "2026-11-01" && shown[0].Collection == "spec",
+            "exact identifier hit with path, lines, source_url, captured; dot folders skipped");
+        File.WriteAllText(Path.Combine(folder, "sub", "a.md"), "---\ntitle: A\n---\n# A\n\nNow it says claimDate.\n");
+        DocIndex.Build(docsRoot, "spec", [], false, false);
+        Check(DocIndex.Hits(docsRoot, [], "submissionAuthorityInd", 5, null, true, none)!.Count == 0
+            && DocIndex.Hits(docsRoot, [], "claimDate", 5, null, true, none)!.Count == 1, "a changed file replaces its passages and full text");
+        File.Delete(Path.Combine(folder, "sub", "a.md"));
+        DocIndex.Build(docsRoot, "spec", [], false, false);
+        Check(DocIndex.Collections(docsRoot, "spec").Single().Passages == 0, "a deleted file leaves the index");
+        Check(DocIndex.Remove(docsRoot, "spec") == 0 && DocIndex.Collections(docsRoot, null).Count == 0, "collection remove");
+    }
+    Console.WriteLine("PASS: hook format, gates, recency, metadata-only migration, transcript filtering, store locks, context budgets, offline preflight and deadline exit, documents and full text");
 }
 finally
 {

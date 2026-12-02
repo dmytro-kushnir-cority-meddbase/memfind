@@ -53,6 +53,21 @@ internal static class Index
     /// <summary>Rank-fusion constant; the models' cosines are on different scales, so only ranks fuse.</summary>
     public const float RrfK = 60f;
 
+    /// <summary>RRF weight of the BM25 (full-text) leg; vector legs weigh 1.</summary>
+    public static float LexicalWeight { get; set; } = 0.25f;
+
+    private static readonly Dictionary<string, IndexFile?> Loaded = new(StringComparer.Ordinal);
+
+    /// <summary>The memory index at <paramref name="path"/>, read once per process.</summary>
+    private static IndexFile? Load(string path)
+    {
+        if (!Loaded.TryGetValue(path, out var index))
+            Loaded[path] = index = File.Exists(path)
+                ? JsonSerializer.Deserialize(File.ReadAllText(path), Ctx.Default.IndexFile)
+                : null;
+        return index;
+    }
+
     public static string PathFor(string root, ModelSpec spec) =>
         System.IO.Path.Combine(root, ".memfind", $"index{spec.Suffix}.json");
 
@@ -216,17 +231,11 @@ internal static class Index
         var path = PathFor(root, spec);
         if (File.Exists(path))
             Embedder.Preload(embedders, spec);
-        var index = File.Exists(path)
-            ? JsonSerializer.Deserialize(File.ReadAllText(path), Ctx.Default.IndexFile)
-            : null;
+        var index = Load(path);
 
         if (index is null || index.Items.Count == 0)
         {
-            Console.Error.WriteLine(
-                spec.Suffix.Length == 0
-                    ? "no index — run: memfind index"
-                    : $"no {spec.Key} index — run: memfind index --model {spec.Key}"
-            );
+            Console.Error.WriteLine($"no {spec.Key} index — run: memfind index --model {spec.Key}");
             return null;
         }
 
@@ -246,10 +255,11 @@ internal static class Index
         int k,
         bool json,
         Dictionary<ModelSpec, Task<Embedder>> embedders,
-        Stream stdout
+        Stream stdout,
+        bool lexical = false
     )
     {
-        var hits = Hits(root, specs, query, k, embedders);
+        var hits = Hits(root, specs, query, k, embedders, lexical);
         if (hits is null)
             return 1;
 
@@ -281,16 +291,21 @@ internal static class Index
         return 0;
     }
 
-    /// <summary>The top k memories: one model's cosines, or the RRF fusion of each model's top 3k (with legs).</summary>
+    /// <summary>
+    /// The top k memories: one model's cosines, or the RRF fusion of each leg's top 3k (with legs). With
+    /// <paramref name="lexical"/> the BM25 ranking of title, description, hook and body is one more leg.
+    /// </summary>
     public static List<(IndexItem Item, float Score, List<Leg>? Legs)>? Hits(
         string root,
         ModelSpec[] specs,
         string query,
         int k,
-        Dictionary<ModelSpec, Task<Embedder>> embedders
+        Dictionary<ModelSpec, Task<Embedder>> embedders,
+        bool lexical = false
     )
     {
-        if (specs.Length == 1)
+        var text = lexical ? TextIndex.Memories(root, query, 3 * k) : [];
+        if (specs.Length == 1 && text.Count == 0)
             return Rank(root, specs[0], query, k, embedders)
                 ?.Select(h => (h.Item, h.Score, (List<Leg>?)null)).ToList();
 
@@ -317,6 +332,26 @@ internal static class Index
 
         if (legs == 0)
             return null;
+
+        if (text.Count > 0)
+        {
+            // A full-text hit joins the fusion through the vector index's own item for that file and line.
+            var items = new Dictionary<(string File, int Line), IndexItem>();
+            foreach (var spec in specs)
+                foreach (var item in Load(PathFor(root, spec))?.Items ?? [])
+                    items.TryAdd((item.File, item.Line), item);
+            for (var rank = 1; rank <= text.Count; rank++)
+            {
+                var (file, line, score) = text[rank - 1];
+                if (!items.TryGetValue((file, line), out var item))
+                    continue;
+                var key = (item.File, item.Line, item.TextHash);
+                if (!fused.TryGetValue(key, out var entry))
+                    entry = (item, 0f, []);
+                entry.Legs.Add(new Leg("fts", score, rank));
+                fused[key] = (entry.Item, entry.Score + LexicalWeight / (RrfK + rank), entry.Legs);
+            }
+        }
 
         return fused
             .Values.OrderByDescending(h => h.Score)

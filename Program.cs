@@ -10,7 +10,6 @@ var memoryOnly = false;
 var rebuild = false;
 var includeAgents = true;
 var sources = TranscriptSources.All;
-var fp32 = false;
 var gpu = false;
 string? model = null;
 var chats = false;
@@ -19,6 +18,10 @@ var context = 3;
 var recency = new RecencyOptions();
 var budgetMs = 7000;
 var idleMinutes = 30;
+var docs = false;
+string? collection = null;
+var lexical = true;
+var hookFts = false;
 
 for (var i = 0; i < args.Length; i++)
 {
@@ -107,10 +110,6 @@ for (var i = 0; i < args.Length; i++)
             }
             break;
 
-        case "--fp32":
-            fp32 = true;
-            break;
-
         case "--gpu":
             gpu = true;
             break;
@@ -122,7 +121,7 @@ for (var i = 0; i < args.Length; i++)
         case "--model":
             if (i + 1 >= args.Length)
             {
-                Console.Error.WriteLine($"--model needs one of {ModelSpec.Keys}|both");
+                Console.Error.WriteLine($"--model needs one of {ModelSpec.Keys}, or a comma list");
                 return 2;
             }
             model = args[++i];
@@ -194,20 +193,43 @@ for (var i = 0; i < args.Length; i++)
         case "--all":
             break;
 
+        case "--docs":
+            docs = true;
+            break;
+
+        case "--collection":
+            if (i + 1 >= args.Length)
+            {
+                Console.Error.WriteLine("--collection needs a name");
+                return 2;
+            }
+            collection = args[++i];
+            docs = true;
+            break;
+
+        case "--no-fts":
+            lexical = false;
+            break;
+
+        case "--fts":
+            hookFts = true;
+            break;
+
+        case "--fts-weight":
+            if (i + 1 >= args.Length
+                || !float.TryParse(args[++i], NumberStyles.Float, CultureInfo.InvariantCulture, out var weight)
+                || !float.IsFinite(weight) || weight < 0)
+            {
+                Console.Error.WriteLine("--fts-weight needs a non-negative number");
+                return 2;
+            }
+            MemFind.Index.LexicalWeight = weight;
+            break;
+
         default:
             words.Add(args[i]);
             break;
     }
-}
-
-if (fp32)
-{
-    if (model is not null && model != "bge-fp32")
-    {
-        Console.Error.WriteLine($"--fp32 and --model {model} disagree");
-        return 2;
-    }
-    model = "bge-fp32";
 }
 
 ModelSpec[] specs;
@@ -215,17 +237,19 @@ if (model is null)
 {
     specs = [ModelSpec.Default];
 }
-else if (model == "both")
-{
-    specs = ModelSpec.Indexes;
-}
 else if (ModelSpec.ByKey(model) is { } picked)
 {
     specs = [picked];
 }
+else if (model.Contains(',') && model.Split(',').Select(ModelSpec.ByKey).ToArray() is var listed
+         && listed.All(m => m is not null) && listed.Distinct().Count() == listed.Length)
+{
+    // A comma list fuses those models, e.g. --model gemma,gemma2.
+    specs = listed!;
+}
 else
 {
-    Console.Error.WriteLine($"--model needs one of {ModelSpec.Keys}|both");
+    Console.Error.WriteLine($"--model needs one of {ModelSpec.Keys}, or a comma list");
     return 2;
 }
 
@@ -240,12 +264,19 @@ using var stdout = new BufferedStream(Console.OpenStandardOutput());
 if (words.Count == 1 && words[0] == "context-hook")
 {
     // The hook's own default is three hits per source, not the CLI's five.
-    return ContextHook.Run(store, model is null ? ModelSpec.Indexes : specs, recency,
-        args.Contains("-k") ? k : 3, budgetMs, stdout);
+    return ContextHook.Run(store, specs, recency,
+        args.Contains("-k") ? k : 3, budgetMs, stdout, hookFts, gpu);
 }
 
 if (words.Count == 1 && words[0] == "serve")
-    return ContextHook.Serve(idleMinutes);
+{
+    if (specs.Length != 1)
+    {
+        Console.Error.WriteLine("serve hosts one model: --model gemma or --model gemma2");
+        return 2;
+    }
+    return ContextHook.Serve(idleMinutes, specs[0], gpu);
+}
 
 if (words.Count == 1 && words[0] == "index")
 {
@@ -258,16 +289,39 @@ if (words.Count == 1 && words[0] == "index")
     }
 
     var code = 0;
-    foreach (var spec in specs)
+    if (!docs)
     {
-        if (!chatsOnly)
-            code = MemFind.Index.Build(store, spec, gpu, sources);
+        foreach (var spec in specs)
+        {
+            if (!chatsOnly)
+                code = MemFind.Index.Build(store, spec, gpu, sources);
+            if (code == 0 && !memoryOnly)
+                code = ChatIndex.Build(store, rebuild, includeAgents, sources, spec, gpu);
+            if (code != 0)
+                break;
+        }
+        if (code == 0 && !chatsOnly)
+            code = TextIndex.SyncMemories(store, sources);
         if (code == 0 && !memoryOnly)
-            code = ChatIndex.Build(store, rebuild, includeAgents, sources, spec, gpu);
-        if (code != 0)
-            break;
+            code = TextIndex.SyncChats(store, rebuild, includeAgents, sources);
     }
+    // Registered collections get their passages and full text refreshed with everything else; their vectors
+    // only under --docs/--collection, so a SessionStart `memfind index` never embeds documents on the CPU.
+    if (code == 0 && !chatsOnly && !memoryOnly)
+        code = DocIndex.Build(store, collection, specs, gpu, rebuild, embed: docs);
     return code;
+}
+
+if (words.Count > 0 && words[0] == "collection")
+{
+    if (words.Count == 4 && words[1] == "add")
+        return DocIndex.Add(store, words[2], words[3]);
+    if (words.Count == 3 && words[1] == "remove")
+        return DocIndex.Remove(store, words[2]);
+    if (words.Count == 2 && words[1] == "list")
+        return DocIndex.List(store, json, stdout);
+    Console.Error.WriteLine("collection needs: add <name> <folder> | remove <name> | list");
+    return 2;
 }
 
 if (words.Count == 1 && words[0] == "stats")
@@ -289,6 +343,9 @@ if (words.Count > 0 && words[0] == "show")
         Console.Error.WriteLine($"not a <file>:<line> anchor: {anchor}");
         return 2;
     }
+
+    if (anchor[..colon].EndsWith(".md", StringComparison.OrdinalIgnoreCase))
+        return DocIndex.Show(store, anchor[..colon], showLine, context, json, stdout);
 
     return Show.Run(
         anchor[..colon],
@@ -312,15 +369,24 @@ var embedders = new Dictionary<ModelSpec, Task<Embedder>>();
 
 try
 {
+    if (docs && (chatsOnly || memoryOnly))
+    {
+        Console.Error.WriteLine("--docs/--collection searches documents only; it excludes --chats and --memories");
+        return 2;
+    }
+    if (docs)
+        // Without --model, documents are searched with every model that has vectors for them.
+        return DocIndex.Search(store, model is null ? DocIndex.Models(store, collection) : specs, query, k, collection,
+            lexical, json, embedders, stdout);
     if (chatsOnly)
-        return ChatIndex.Search(store, specs, query, k, json, embedders, stdout);
+        return ChatIndex.Search(store, specs, query, k, json, embedders, stdout, lexical);
     if (memoryOnly)
-        return MemFind.Index.Search(store, specs, query, k, json, embedders, stdout);
+        return MemFind.Index.Search(store, specs, query, k, json, embedders, stdout, lexical);
 
-    var code = MemFind.Index.Search(store, specs, query, k, json, embedders, stdout);
+    var code = MemFind.Index.Search(store, specs, query, k, json, embedders, stdout, lexical);
     if (!json)
         Console.WriteLine();
-    var chatCode = ChatIndex.Search(store, specs, query, k, json, embedders, stdout);
+    var chatCode = ChatIndex.Search(store, specs, query, k, json, embedders, stdout, lexical);
     return code == 0 || chatCode == 0 ? 0 : 1;
 }
 finally
@@ -330,7 +396,7 @@ finally
 
 static int Stats(string store, bool json, Stream stdout)
 {
-    var counts = ModelSpec.Indexes.Select(spec => Count(store, spec)).ToList();
+    var counts = ModelSpec.All.Select(spec => Count(store, spec)).ToList();
     var main = counts[0];
 
     if (json)
@@ -369,6 +435,11 @@ static int Stats(string store, bool json, Stream stdout)
             writer.WriteEndObject();
         }
         writer.WriteEndArray();
+        writer.WriteNumber("dbBytes"u8, ChatIndex.Size(Db.PathFor(store)));
+        writer.WriteStartArray("collections"u8);
+        foreach (var c in DocIndex.Collections(store, null))
+            System.Text.Json.JsonSerializer.Serialize(writer, c, Ctx.Default.CollectionInfo);
+        writer.WriteEndArray();
         writer.WriteEndObject();
         writer.Flush();
         stdout.WriteByte((byte)'\n');
@@ -405,6 +476,11 @@ static int Stats(string store, bool json, Stream stdout)
         );
     }
 
+    Console.WriteLine($"memfind.db     {ChatIndex.Size(Db.PathFor(store)) / 1048576} MB (full text; document passages and vectors)");
+    foreach (var c in DocIndex.Collections(store, null))
+        Console.WriteLine(
+            $"{("docs." + c.Name).PadRight(14)} {c.Files} files, {c.Passages} passages, models {(c.Models.Count == 0 ? "(none)" : string.Join(',', c.Models))}, {c.Root}"
+        );
     Console.WriteLine(
         $"threads        {Embedder.Threads} intra-op, {Embedder.Threads} parse, 1 session, batch {Embedder.BatchSize} ({Environment.ProcessorCount} cores)"
     );
@@ -454,13 +530,18 @@ static void Usage()
 
           memfind index [options]              build both indexes (<store>/.memfind/)
           memfind <query words...> [-k N]      search memories, chats and agent chats; default k=5
-          memfind ... --model bge|gemma|both   which model to index/search with
+          memfind ... --model gemma|gemma2     which model to index/search with
           memfind <query words...> --chats     search chat transcripts only (main and agent)
           memfind <query words...> --memories  search memories only
-          memfind show <file>:<line> [-c N]    print that transcript message in full
+          memfind show <file>:<line> [-c N]    print that transcript message, or document passage, in full
+          memfind collection add <name> <dir>  register a folder of Markdown (*.md, recursive) as a collection
+          memfind collection remove <name>     drop a collection and its index
+          memfind collection list              registered collections
+          memfind <query words...> --docs      search every document collection
+          memfind <query words...> --collection <name>   search one collection
           memfind stats                        what is indexed
           memfind context-hook [options]       Claude Code / Codex prompt hook (stdin/stdout JSON);
-                                               --model defaults to both, -k to 3 per source
+                                               --model defaults to gemma, -k to 3 per source
           memfind serve [--idle-minutes N]     keep gemma's query session loaded for context-hook;
                                                context-hook starts it when absent; exits after
                                                N idle minutes (default 30)
@@ -469,12 +550,13 @@ static void Usage()
         Index options:
           --chats-only     skip the memory store
           --memory-only    skip the transcripts
-          --rebuild        ignore the incremental state and re-read every transcript
+          --rebuild        ignore the incremental state and re-read every transcript and document
+          --docs           index document collections only (all registered)
+          --collection <n> index that collection only
           --no-agents      skip subagent transcripts (indexed by default)
           --sources <list> claude, codex or claude,codex (default: both); codex covers its
                            rollouts and memories. Codex can import Claude chats, so
                            `index --sources claude` avoids indexing them twice
-          --fp32           alias for --model bge-fp32
           --gpu            try the CUDA execution provider, fall back to CPU
           --threads N      intra-op and parse threads (default: half the cores)
 
@@ -493,12 +575,14 @@ static void Usage()
                            (default: 0.001; 0 disables; memories never decay)
           --recency-half-life <days>   context-hook only: age at half the power-law bonus
                            (default: 21, > 0); bonus = boost / sqrt(1 + 3 * age / days)
-          --model <name>   bge (default), bge-fp32, gemma, or both
+          --model <name>   gemma (default), gemma2, or a comma list such as gemma,gemma2
           --chats, --chats-only     search chat transcripts only (main and agent)
           --memories, --memory-only search memories only
-          --all            search everything (the default)
+          --all            search memories and chats (the default; collections need --docs)
+          --no-fts         vectors only: leave out the full-text (BM25) leg of the fusion
 
-        Every hit names its source: memory, chat/agent (Claude), or codex/codex-agent.
+        Every hit names its source: memory, chat/agent (Claude), codex/codex-agent, or doc
+        (with its collection, source_url and captured date from the document's front matter).
         --json carries the same value in "source". Paths support ~ and native separators.
 
         A chat hit prints three lines: the score row, the transcript path with the
@@ -508,10 +592,10 @@ static void Usage()
         Exit codes: 0 ok, 1 missing/old index or an anchor that is not a message,
         2 bad arguments.
 
-        Models: bge-small-en-v1.5 (384-dim, int8, the default) and embeddinggemma-300m
+        Models: embeddinggemma-300m (768-dim, int8, the default) and embeddinggemma-2
         (768-dim, int8), cached in local app data/memfind/, downloaded from
-        huggingface.co on first use. Each keeps its own index files; gemma's carry a
-        .gemma suffix. --model both searches each and fuses the two rankings (RRF),
+        huggingface.co on first use. Each keeps its own index files, with a .gemma or
+        .gemma2 suffix. --model gemma,gemma2 searches each and fuses the two rankings (RRF),
         printing the fused score. Indexing reads both Claude and Codex session roots unless --sources narrows it.
 
         Examples:
